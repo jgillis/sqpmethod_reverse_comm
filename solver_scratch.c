@@ -612,6 +612,29 @@ casadi_real casadi_fabs(casadi_real x) {
 #endif
 }
 
+/* SQP solver state machine for reverse communication */
+enum casadi_sqpmethod_state {
+  SQP_STATE_INIT,         /* Initialize iteration, check convergence */
+  SQP_STATE_NEED_JAC,     /* Waiting for user to provide f, grad_f, g, jac_g */
+  SQP_STATE_AFTER_JAC,    /* Process Jacobian, compute Lagrangian gradient */
+  SQP_STATE_NEED_HESS,    /* Waiting for user to provide Hessian */
+  SQP_STATE_AFTER_HESS,   /* Process Hessian, convexify, formulate QP */
+  SQP_STATE_SOLVE_QP,     /* Solve QP subproblem */
+  SQP_STATE_NEED_FG_LS,   /* Line search: waiting for f, g at candidate point */
+  SQP_STATE_AFTER_FG_LS,  /* Process line search result, accept/reject step */
+  SQP_STATE_CONVERGED,    /* Optimal solution found */
+  SQP_STATE_MAX_ITER,     /* Maximum iterations reached */
+  SQP_STATE_ERROR         /* Error occurred */
+};
+
+/* Request codes for reverse communication */
+enum casadi_sqpmethod_request {
+  SQP_REQUEST_NONE = 0,  /* No evaluation needed, continue */
+  SQP_REQUEST_JAC = 1,   /* Evaluate f, grad_f, g, jac_g at current x */
+  SQP_REQUEST_HESS = 2,  /* Evaluate Hessian of Lagrangian at current x, lam */
+  SQP_REQUEST_FG = 3     /* Evaluate f, g at candidate point (line search) */
+};
+
 struct casadi_sqpmethod_prob {
   const struct casadi_nlpsol_prob* nlp;
   const casadi_int *sp_h, *sp_a, *sp_hr;
@@ -620,6 +643,24 @@ struct casadi_sqpmethod_prob {
 };
 struct casadi_sqpmethod_data {
   const struct casadi_sqpmethod_prob* prob;
+  struct casadi_nlpsol_data* nlp;  /* NLP data (includes current point z, multipliers lam) */
+
+  /* State machine variables for reverse communication */
+  enum casadi_sqpmethod_state state;
+  casadi_int iter_count;    /* Main SQP iteration counter */
+  casadi_int ls_iter;       /* Line search iteration counter */
+  casadi_real t;            /* Current step size in line search */
+  casadi_real sigma;        /* Penalty parameter for L1 merit function */
+  casadi_real l1, l1_cand;  /* Merit function at current and candidate points */
+  casadi_real pr_inf;       /* Primal infeasibility */
+  casadi_real du_inf;       /* Dual infeasibility (norm of Lagrangian gradient) */
+  casadi_real dx_norminf;   /* Infinity norm of step */
+  casadi_real F_sens;       /* Sensitivity term for line search */
+  casadi_real tl1;          /* Right-hand side of Armijo condition */
+  casadi_real fk_cand;      /* Objective value at candidate point */
+  casadi_real l1_infeas;    /* Infeasibility contribution to merit function */
+
+  /* Workspace arrays */
   casadi_real* z_cand;
   casadi_real *gLag, *gLag_old;
   casadi_real *gf;
@@ -706,6 +747,21 @@ void casadi_sqpmethod_init(struct casadi_sqpmethod_data* d,
   d->res = *res;
   d->iw = *iw;
   d->w = *w;
+
+  d->state = SQP_STATE_INIT;
+  d->iter_count = 0;
+  d->ls_iter = 0;
+  d->t = 1.0;
+  d->sigma = 0.0;
+  d->l1 = 0.0;
+  d->l1_cand = 0.0;
+  d->pr_inf = 0.0;
+  d->du_inf = 0.0;
+  d->dx_norminf = 0.0;
+  d->F_sens = 0.0;
+  d->tl1 = 0.0;
+  d->fk_cand = 0.0;
+  d->l1_infeas = 0.0;
 }
 
 void casadi_copy(const casadi_real* x, casadi_int n, casadi_real* y) {
@@ -1238,6 +1294,190 @@ casadi_real casadi_sum_viol(casadi_int n, const casadi_real* x, const casadi_rea
   return r;
 }
 
+static int casadi_f4(const casadi_real** arg, casadi_real** res, casadi_int* iw, casadi_real* w, int mem);
+int casadi_f4_checkout(void);
+void casadi_f4_release(int mem);
+
+int casadi_sqpmethod_step(struct casadi_sqpmethod_data* d, int* request) {
+  const casadi_real one = 1.0;
+  int flag, mid;
+  struct casadi_convexify_config cvx_config;
+  struct casadi_nlpsol_data* d_nlp = d->nlp;
+  const struct casadi_sqpmethod_prob* p = d->prob;
+
+  *request = SQP_REQUEST_NONE;
+
+  switch (d->state) {
+    case SQP_STATE_INIT:
+      d->state = SQP_STATE_NEED_JAC;
+      *request = SQP_REQUEST_JAC;
+      d->arg[0] = d_nlp->z;
+      d->arg[1] = d_nlp->p;
+      d->res[0] = &d_nlp->objective;
+      d->res[1] = d->gf;
+      d->res[2] = d_nlp->z + p->nlp->nx;
+      d->res[3] = d->Jk;
+      return 0;
+
+    case SQP_STATE_AFTER_JAC:
+      casadi_copy(d->gf, p->nlp->nx, d->gLag);
+      casadi_mv(d->Jk, p->sp_a, d_nlp->lam + p->nlp->nx, d->gLag, 1);
+      casadi_axpy(p->nlp->nx, 1.0, d_nlp->lam, d->gLag);
+
+      d->pr_inf = casadi_max_viol(p->nlp->nx + p->nlp->ng, d_nlp->z, d_nlp->lbz, d_nlp->ubz);
+      d->du_inf = casadi_norm_inf(p->nlp->nx, d->gLag);
+      d->dx_norminf = casadi_norm_inf(p->nlp->nx, d->dx);
+
+      if (d->iter_count >= 0 && d->pr_inf < 1e-06 && d->du_inf < 1e-06) {
+        d->state = SQP_STATE_CONVERGED;
+        return 1;
+      }
+      if (d->iter_count >= 50) {
+        d->state = SQP_STATE_MAX_ITER;
+        return 1;
+      }
+      if (d->iter_count >= 1 && d->iter_count >= 0 && d->dx_norminf <= 1e-10) {
+        d->state = SQP_STATE_CONVERGED;
+        return 1;
+      }
+
+      d->state = SQP_STATE_NEED_HESS;
+      *request = SQP_REQUEST_HESS;
+      d->arg[0] = d_nlp->z;
+      d->arg[1] = d_nlp->p;
+      d->arg[2] = &one;
+      d->arg[3] = d_nlp->lam + p->nlp->nx;
+      d->res[0] = d->Bk;
+      return 0;
+
+    case SQP_STATE_AFTER_HESS:
+      cvx_config.strategy = CVX_REGULARIZE;
+      cvx_config.type_in = CVX_SYMM;
+      cvx_config.Hsp = p->sp_h;
+      cvx_config.Hrsp = p->sp_h;
+      cvx_config.margin = 1e-07;
+      cvx_config.Hsp_project = 0;
+      cvx_config.scc_transform = 0;
+      cvx_config.scc_offset = 0;
+      cvx_config.scc_mapping = 0;
+      cvx_config.scc_offset_size = 0;
+      cvx_config.max_iter_eig = 200;
+      cvx_config.verbose = 0;
+      if (convexify_eval(&cvx_config, d->Bk, d->Bk, d->iw, d->w)) {
+        d->state = SQP_STATE_ERROR;
+        return -1;
+      }
+
+      casadi_copy(d_nlp->lbz, p->nlp->nx + p->nlp->ng, d->lbdz);
+      casadi_axpy(p->nlp->nx + p->nlp->ng, -1.0, d_nlp->z, d->lbdz);
+      casadi_copy(d_nlp->ubz, p->nlp->nx + p->nlp->ng, d->ubdz);
+      casadi_axpy(p->nlp->nx + p->nlp->ng, -1.0, d_nlp->z, d->ubdz);
+
+      casadi_copy(d_nlp->lam, p->nlp->nx + p->nlp->ng, d->dlam);
+      casadi_clear(d->dx, p->nlp->nx);
+
+      d->iter_count++;
+
+      d->state = SQP_STATE_SOLVE_QP;
+      return casadi_sqpmethod_step(d, request);
+
+    case SQP_STATE_SOLVE_QP:
+      d->arg[0] = d->Bk;
+      d->arg[1] = d->gf;
+      d->arg[2] = d->Jk;
+      d->arg[3] = d->lbdz + p->nlp->nx;
+      d->arg[4] = d->ubdz + p->nlp->nx;
+      d->arg[5] = d->lbdz;
+      d->arg[6] = d->ubdz;
+      d->arg[7] = d->dx;
+      d->arg[8] = d->dlam;
+      d->arg[9] = d->dlam + p->nlp->nx;
+      d->arg[10] = 0;
+      d->arg[11] = 0;
+      d->res[0] = d->dx;
+      d->res[1] = 0;
+      d->res[2] = d->dlam + p->nlp->nx;
+      d->res[3] = d->dlam;
+
+      mid = casadi_f4_checkout();
+      if (mid < 0) {
+        d->state = SQP_STATE_ERROR;
+        return -1;
+      }
+      flag = casadi_f4(d->arg, d->res, d->iw, d->w, mid);
+      casadi_f4_release(mid);
+      if (flag == -1000) {
+        d->state = SQP_STATE_ERROR;
+        return -1000;
+      }
+
+      d->sigma = casadi_fmax(d->sigma, 1.01 * casadi_norm_inf(p->nlp->nx + p->nlp->ng, d->dlam));
+
+      d->l1_infeas = casadi_sum_viol(p->nlp->nx + p->nlp->ng, d_nlp->z, d_nlp->lbz, d_nlp->ubz);
+      d->l1 = d_nlp->objective + d->sigma * d->l1_infeas;
+
+      d->F_sens = casadi_dot(p->nlp->nx, d->dx, d->gf);
+      d->tl1 = d->F_sens - d->sigma * d->l1_infeas;
+
+      d->t = 1.0;
+      d->l1_cand = 0.0;
+      d->ls_iter = 0;
+
+      d->state = SQP_STATE_NEED_FG_LS;
+      return casadi_sqpmethod_step(d, request);
+
+    case SQP_STATE_NEED_FG_LS:
+      d->ls_iter++;
+      casadi_copy(d_nlp->z, p->nlp->nx, d->z_cand);
+      casadi_axpy(p->nlp->nx, d->t, d->dx, d->z_cand);
+
+      *request = SQP_REQUEST_FG;
+      d->arg[0] = d->z_cand;
+      d->arg[1] = d_nlp->p;
+      d->res[0] = &d->fk_cand;
+      d->res[1] = d->z_cand + p->nlp->nx;
+      return 0;
+
+    case SQP_STATE_AFTER_FG_LS:
+      d->l1_cand = d->fk_cand + d->sigma * casadi_sum_viol(p->nlp->nx + p->nlp->ng, d->z_cand, d_nlp->lbz, d_nlp->ubz);
+
+      if (d->l1_cand <= d->l1 + d->t * 0.0001 * d->tl1) {
+        casadi_scal(p->nlp->nx + p->nlp->ng, 1 - d->t, d_nlp->lam);
+        casadi_axpy(p->nlp->nx + p->nlp->ng, d->t, d->dlam, d_nlp->lam);
+        casadi_scal(p->nlp->nx, d->t, d->dx);
+        casadi_axpy(p->nlp->nx, 1.0, d->dx, d_nlp->z);
+
+        d->state = SQP_STATE_INIT;
+        return casadi_sqpmethod_step(d, request);
+      }
+
+      if (d->ls_iter >= p->max_iter_ls) {
+        casadi_scal(p->nlp->nx + p->nlp->ng, 1 - d->t, d_nlp->lam);
+        casadi_axpy(p->nlp->nx + p->nlp->ng, d->t, d->dlam, d_nlp->lam);
+        casadi_scal(p->nlp->nx, d->t, d->dx);
+        casadi_axpy(p->nlp->nx, 1.0, d->dx, d_nlp->z);
+
+        d->state = SQP_STATE_INIT;
+        return casadi_sqpmethod_step(d, request);
+      }
+
+      d->t = 0.8 * d->t;
+      d->state = SQP_STATE_NEED_FG_LS;
+      return casadi_sqpmethod_step(d, request);
+
+    case SQP_STATE_CONVERGED:
+    case SQP_STATE_MAX_ITER:
+      return 1;
+
+    case SQP_STATE_ERROR:
+      return -1;
+
+    default:
+      d->state = SQP_STATE_ERROR;
+      return -1;
+  }
+}
+
 static int casadi_f0_mem_counter = 0;
 static int casadi_f0_unused_stack_counter = -1;
 static int casadi_f0_unused_stack[CASADI_MAX_NUM_THREADS];
@@ -1432,16 +1672,13 @@ void casadi_f4_release(int mem) {
 
 /* solver:(x0[3],p[],lbx[3],ubx[3],lbg[2],ubg[2],lam_x0[3],lam_g0[2])->(x[3],f,g[2],lam_x[3],lam_g[2],lam_p[]) */
 static int casadi_f0(const casadi_real** arg, casadi_real** res, casadi_int* iw, casadi_real* w, int mem) {
-  casadi_int iter_count=0, ls_iter=0;
-  casadi_real F_sens, du_inf, dx_norminf, fk_cand, l1, l1_cand, l1_infeas, pr_inf, sigma=0.0, t=0.0, tl1;
-  const casadi_real one=1;
-  int flag, mid, ret;
-  struct casadi_convexify_config cvx_config;
   struct casadi_nlpsol_data d_nlp;
   struct casadi_nlpsol_prob p_nlp;
   struct casadi_oracle_data d_oracle;
   struct casadi_sqpmethod_data* d=&casadi_f0_mem[mem];
   struct casadi_sqpmethod_prob p;
+  int request = SQP_REQUEST_NONE;
+  int status;
   d_nlp.oracle = &d_oracle;
   d_nlp.p = arg[1];
   d_nlp.lbx = arg[2];
@@ -1499,157 +1736,49 @@ static int casadi_f0(const casadi_real** arg, casadi_real** res, casadi_int* iw,
     casadi_clear(d_nlp.lam+3, 2);
   }
   d->prob = &p;
+  d->nlp = &d_nlp;
   p.sp_h = casadi_s1;
   p.sp_a = casadi_s0;
   p.merit_memsize = 4;
   p.max_iter_ls = 3;
   p.nlp = &p_nlp;
   casadi_sqpmethod_init(d, &arg, &res, &iw, &w, 0, 0);
-  casadi_clear(d->dx, 3);
-  /* MAIN OPTIMIZATION LOOP */
+
   while (1) {
-    /* Evaluate f, g and first order derivative information */
-    d->arg[0] = d_nlp.z;
-    d->arg[1] = d_nlp.p;
-    d->res[0] = &d_nlp.objective;
-    d->res[1] = d->gf;
-    d->res[2] = d_nlp.z+3;
-    d->res[3] = d->Jk;
-    if (casadi_f2(d->arg, d->res, d->iw, d->w, 0)) return 1;
-    /* Evaluate the gradient of the Lagrangian */
-    casadi_copy(d->gf, 3, d->gLag);
-    casadi_mv(d->Jk, casadi_s0, d_nlp.lam+3, d->gLag, 1);
-    casadi_axpy(3, 1.0, d_nlp.lam, d->gLag);
-    /* Primal infeasability */
-    pr_inf = casadi_max_viol(5, d_nlp.z, d_nlp.lbz, d_nlp.ubz);
-    /* inf-norm of lagrange gradient */
-    du_inf = casadi_norm_inf(3, d->gLag);
-    /* inf-norm of step */
-    dx_norminf = casadi_norm_inf(3, d->dx);
-    /* Checking convergence criteria */
-    if (iter_count >= 0 && pr_inf < 1e-06 && du_inf < 1e-06) break;
-    if (iter_count >= 50) break;
-    if (iter_count >= 1 && iter_count >= 0 && dx_norminf <= 1e-10) break;
-    /* Update/reset exact Hessian */
-    d->arg[0] = d_nlp.z;
-    d->arg[1] = d_nlp.p;
-    d->arg[2] = &one;
-    d->arg[3] = d_nlp.lam+3;
-    d->res[0] = d->Bk;
-    if (casadi_f3(d->arg, d->res, d->iw, d->w, 0)) return 1;
-    cvx_config.strategy = CVX_REGULARIZE;
-    cvx_config.type_in = CVX_SYMM;
-    cvx_config.Hsp = casadi_s1;
-    cvx_config.Hrsp = casadi_s1;
-    cvx_config.margin = 1e-07;
-    cvx_config.Hsp_project = 0;
-    cvx_config.scc_transform = 0;
-    cvx_config.scc_offset = casadi_s2;
-    cvx_config.scc_mapping = casadi_s2;
-    cvx_config.scc_offset_size = 0;
-    cvx_config.max_iter_eig = 200;
-    cvx_config.verbose = 0;
-    if (convexify_eval(&cvx_config, d->Bk,d->Bk,d->iw,w)) return 1;
-    /* Formulate the QP */
-    casadi_copy(d_nlp.lbz, 5, d->lbdz);
-    casadi_axpy(5, -1.0, d_nlp.z, d->lbdz);
-    casadi_copy(d_nlp.ubz, 5, d->ubdz);
-    casadi_axpy(5, -1.0, d_nlp.z, d->ubdz);
-    /* Initial guess */
-    casadi_copy(d_nlp.lam, 5, d->dlam);
-    casadi_clear(d->dx, 3);
-    /* Increase counter */
-    iter_count++;
-    /* Solve the QP */
-    d->arg[0] = 0;
-    d->arg[1] = 0;
-    d->arg[2] = 0;
-    d->arg[3] = 0;
-    d->arg[4] = 0;
-    d->arg[5] = 0;
-    d->arg[6] = 0;
-    d->arg[7] = 0;
-    d->arg[8] = 0;
-    d->arg[9] = 0;
-    d->arg[10] = 0;
-    d->arg[11] = 0;
-    d->arg[0] = d->Bk;
-    d->arg[1] = d->gf;
-    d->arg[7] = d->dx;
-    d->arg[8] = d->dlam;
-    d->arg[9] = d->dlam+3;
-    d->arg[5] = d->lbdz;
-    d->arg[6] = d->ubdz;
-    d->arg[2] = d->Jk;
-    d->arg[3] = d->lbdz+3;
-    d->arg[4] = d->ubdz+3;
-    d->res[0] = 0;
-    d->res[1] = 0;
-    d->res[2] = 0;
-    d->res[3] = 0;
-    d->res[0] = d->dx;
-    d->res[3] = d->dlam;
-    d->res[2] = d->dlam+3;
-    mid = casadi_f4_checkout();
-    if (mid<0) return 1;
-    flag = casadi_f4(d->arg, d->res, d->iw, d->w, mid);
-    casadi_f4_release(mid);
-    ret = flag;
-    if (ret == -1000) return -1000;
-    /* Calculate penalty parameter of merit function */
-    sigma = casadi_fmax(sigma, (1.01*casadi_norm_inf(5, d->dlam)));;
-    /* Calculate L1-merit function in the actual iterate */
-    l1_infeas = casadi_sum_viol(5, d_nlp.z, d_nlp.lbz, d_nlp.ubz);
-    l1 = d_nlp.objective + sigma * l1_infeas;
-    /* Detecting indefiniteness */
-    /* Right-hand side of Armijo condition */
-    F_sens = casadi_dot(3, d->dx, d->gf);
-    tl1 = F_sens - sigma * l1_infeas;
-    /* Stepsize */
-    t = 1.0;
-    /* Merit function value in candidate */
-    l1_cand = 0.0;
-    /* Reset line-search counter, success marker */
-    ls_iter = 0;
-    /* Line-search loop */
-    while (1) {
-      /*  Increase counter */
-      ls_iter++;
-      /* Candidate step */
-      casadi_copy(d_nlp.z, 3, d->z_cand);
-      casadi_axpy(3, t, d->dx, d->z_cand);
-      /* Evaluating objective and constraints */
-      d->arg[0] = d->z_cand;
-      d->arg[1] = d_nlp.p;
-      d->res[0] = &fk_cand;
-      d->res[1] = d->z_cand+3;
-      if (casadi_f1(d->arg, d->res, d->iw, d->w, 0)) {
-        /* Avoid infinite recursion */
-        if (ls_iter == 3) {
-          break;
-        }
-        /* line-search failed, skip iteration */
-        t = 0.8* t;
-        continue;
-      }
-      /* Calculating merit-function in candidate */
-      l1_cand = fk_cand + sigma * casadi_sum_viol(5, d->z_cand, d_nlp.lbz, d_nlp.ubz);
-      if (l1_cand <= l1 + t * 0.0001* tl1) {
-        break;
-      }
-      /* Line-search not successful, but we accept it. */
-      if (ls_iter == 3) {
-        break;
-      }
-      /* Backtracking */
-      t = 0.8* t;
+    status = casadi_sqpmethod_step(d, &request);
+
+    if (status != 0) {
+      if (status < 0) return status;
+      break;
     }
-    /* Candidate accepted, update dual variables */
-    casadi_scal(5, 1-t, d_nlp.lam);
-    casadi_axpy(5, t, d->dlam, d_nlp.lam);
-    casadi_scal(3, t, d->dx);
-    /* Take step */
-    casadi_axpy(3, 1.0, d->dx, d_nlp.z);
+
+    switch (request) {
+      case SQP_REQUEST_JAC:
+        if (casadi_f2(d->arg, d->res, d->iw, d->w, 0)) return 1;
+        d->state = SQP_STATE_AFTER_JAC;
+        break;
+
+      case SQP_REQUEST_HESS:
+        if (casadi_f3(d->arg, d->res, d->iw, d->w, 0)) return 1;
+        d->state = SQP_STATE_AFTER_HESS;
+        break;
+
+      case SQP_REQUEST_FG:
+        if (casadi_f1(d->arg, d->res, d->iw, d->w, 0)) {
+          if (d->ls_iter >= p.max_iter_ls) {
+            d->state = SQP_STATE_AFTER_FG_LS;
+          } else {
+            d->t = 0.8 * d->t;
+            d->state = SQP_STATE_NEED_FG_LS;
+          }
+        } else {
+          d->state = SQP_STATE_AFTER_FG_LS;
+        }
+        break;
+
+      default:
+        break;
+    }
   }
   casadi_copy(d_nlp.z, 3, d_nlp.x);
   casadi_copy(d_nlp.z + 3, 2, d_nlp.g);
